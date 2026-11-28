@@ -48,9 +48,11 @@ def create_app(start_background: bool | None = None) -> Flask:
     app.config["JSON_AS_ASCII"] = False
 
     tick_seconds = float(os.environ.get("TICK_SECONDS", "1.5"))
+    bill_dir = os.environ.get("BILL_DIR", "/data/bills")
     scheduler = Scheduler(
         steps_per_tick=int(os.environ.get("STEPS_PER_TICK", "3")),
         save_delay_ticks=int(os.environ.get("SAVE_DELAY_TICKS", "2")),
+        bill_dir=bill_dir,
     )
     app.extensions["scheduler"] = scheduler
 
@@ -99,6 +101,7 @@ def create_app(start_background: bool | None = None) -> Flask:
             state=snapshot,
             tick_seconds=tick_seconds,
             error=request.args.get("error"),
+            notice=request.args.get("notice"),
         )
 
     @app.get("/healthz")
@@ -181,11 +184,44 @@ def create_app(start_background: bool | None = None) -> Flask:
             return error_response(str(exc), 404)
         return respond("release_receipt", {"receipt": receipt})
 
+    @app.post("/api/settlements")
+    @app.post("/settlements")
+    def create_settlement():
+        data = request.get_json(silent=True) or request.form
+        raw_tick = data.get("up_to_tick", data.get("tick"))
+        try:
+            up_to_tick = int(raw_tick)
+        except (TypeError, ValueError):
+            return error_response("请填写一个整数拍号")
+        try:
+            result = scheduler.settle(up_to_tick)
+        except ValueError as exc:
+            return error_response(str(exc))
+        if is_api_request():
+            return jsonify({"ok": True, "action": "settle", **result})
+        if result["empty"]:
+            return redirect(url_for("index", error=result["message"]))
+        ids = "、".join(b["id"] for b in result["created"])
+        return redirect(url_for("index", notice=f"{result['message']}：{ids}"))
+
+    @app.post("/api/settlements/fail-next-write")
+    @app.post("/settlements/fail-next-write")
+    def toggle_bill_write_failure():
+        data = request.get_json(silent=True) or request.form
+        enabled = _as_bool(data, "enabled", True)
+        result = scheduler.set_bill_write_failure(enabled)
+        if is_api_request():
+            return jsonify({"ok": True, "action": "fail_next_bill_write", **result})
+        return redirect(url_for("index"))
+
     @app.post("/api/reset")
     @app.post("/reset")
     def reset():
+        # reset() blocks inside the core until in-flight bill writes finish.
         scheduler.reset()
-        return respond("reset")
+        if is_api_request():
+            return jsonify({"ok": True, "action": "reset"})
+        return redirect(url_for("index", notice="已重置：上一轮结算单仍可在下方查询"))
 
     return app
 

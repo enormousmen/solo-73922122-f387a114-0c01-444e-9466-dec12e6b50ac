@@ -24,6 +24,9 @@
 {% if error %}
 <div class="banner error">{{ error }}</div>
 {% endif %}
+{% if notice %}
+<div class="banner success">{{ notice }}</div>
+{% endif %}
 
 <main class="layout">
   <section class="card submit-card">
@@ -182,6 +185,86 @@
               {% endif %}
             </td>
           </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <section class="card settlement-card">
+    <h2>算力结算（节点拍计量）</h2>
+    <div class="settle-meta">
+      <span class="pill">计量轮次 第 {{ state.settlement.meter_round }} 轮</span>
+      <span class="pill">当前拍 #{{ state.tick }}</span>
+      <span class="pill warn">未结节点拍 {{ state.settlement.open_node_ticks }}</span>
+      {% if state.settlement.in_flight_bills %}<span class="pill info">写盘中 {{ state.settlement.in_flight_bills }} 笔</span>{% endif %}
+      {% if state.settlement.fail_next_bill_write %}<span class="pill danger">下次结算写盘将失败</span>{% endif %}
+    </div>
+    <p class="hint">计量规则：节点实际推进训练每拍记 1 个节点拍；双机单推进一拍、两台合计 2 个。保存失败后仍在计算照计；已停算待回执的节点和仅预留的节点不计。每个节点拍最多进入一张结算单。</p>
+
+    <form method="post" action="{{ url_for('create_settlement') }}" class="settle-form" id="settle-form">
+      <label class="fieldline">
+        已结束拍号（按任务结算截至该拍的未结用量）
+        <input type="number" name="up_to_tick" min="1" max="{{ state.tick }}" step="1" placeholder="例如 {{ state.tick }}" required>
+      </label>
+      <button class="button primary" type="submit" {% if state.tick < 1 %}disabled{% endif %}>按此拍出单</button>
+    </form>
+
+    <h3>本轮未结用量（按任务）</h3>
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>任务</th><th>未结节点拍</th><th>涉及节点</th><th>拍号范围</th></tr></thead>
+        <tbody>
+          {% for row in state.settlement.open_usage %}
+          <tr data-testid="open-usage-row" data-job-id="{{ row.job_id }}">
+            <td><strong>{{ row.job_id }}</strong></td>
+            <td><span data-testid="open-node-ticks">{{ row.node_ticks }}</span></td>
+            <td>{% for n in row.nodes %}<span class="tag">{{ n.node_id }} ×{{ n.node_ticks }}</span>{% endfor %}</td>
+            <td>#{{ row.min_tick }} ~ #{{ row.max_tick }}</td>
+          </tr>
+          {% else %}
+          <tr><td colspan="4" class="empty">本轮没有未结用量。</td></tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+
+    <div class="settle-controls">
+      <form method="post" action="{{ url_for('toggle_bill_write_failure') }}">
+        {% if state.settlement.fail_next_bill_write %}
+        <input type="hidden" name="enabled" value="false">
+        <button class="button secondary small" type="submit">取消写盘失败模拟</button>
+        {% else %}
+        <input type="hidden" name="enabled" value="true">
+        <button class="button danger small" type="submit">模拟下次结算写盘失败</button>
+        {% endif %}
+      </form>
+      <span class="muted">写盘在后台进行，不阻塞训练推进；写盘成功才结清，失败会报错且用量保持可结算。</span>
+    </div>
+
+    <h3>结算单（持久卷：{{ state.settlement.bill_dir }}）</h3>
+    <div class="table-wrap tall">
+      <table>
+        <thead><tr><th>结算单</th><th>轮次</th><th>任务</th><th>截至拍</th><th>节点拍</th><th>状态</th><th>生成时间/文件</th></tr></thead>
+        <tbody>
+          {% for bill in state.settlement.bills %}
+          <tr data-testid="bill-row" data-bill-id="{{ bill.id }}" class="bill-{{ bill.status }}">
+            <td><strong>{{ bill.id }}</strong></td>
+            <td>第 {{ bill.meter_round }} 轮</td>
+            <td>{{ bill.job_id }}</td>
+            <td>#{{ bill.up_to_tick }}</td>
+            <td>{{ bill.node_ticks }}</td>
+            <td>
+              <span class="badge bill-status-{{ bill.status }}">{{ bill.status_label }}</span>
+              {% if bill.error %}<br><small class="muted">{{ bill.error }}</small>{% endif %}
+            </td>
+            <td>
+              <small>{{ bill.created_time }}{% if bill.settled_time %} → {{ bill.settled_time }}{% endif %}</small>
+              {% if bill.file_path %}<br><small class="muted">{{ bill.file_path }}</small>{% endif %}
+            </td>
+          </tr>
+          {% else %}
+          <tr><td colspan="7" class="empty">暂无结算单。</td></tr>
           {% endfor %}
         </tbody>
       </table>

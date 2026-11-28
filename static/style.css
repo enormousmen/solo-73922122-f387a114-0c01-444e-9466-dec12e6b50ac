@@ -59,6 +59,7 @@ h4 { margin: .8rem 0 .45rem; font-size: .92rem; }
 .queue-card { grid-column: 2; grid-row: 1; }
 .nodes-section { grid-column: 1 / -1; }
 .jobs-card { grid-column: 1 / -1; }
+.settlement-card { grid-column: 1 / -1; }
 .receipts-card { grid-column: 1 / 2; }
 .events-card { grid-column: 2 / 3; }
 
@@ -172,6 +173,21 @@ tr:hover td { background: #fafcff; }
 .event.level-error { border-left-color: var(--danger); background: #fef2f2; }
 
 .banner.error { max-width: 1440px; margin: .8rem auto 0; padding: .75rem 1rem; background: #fef2f2; border: 1px solid #fecaca; color: #991b1b; border-radius: 12px; }
+.banner.success { max-width: 1440px; margin: .8rem auto 0; padding: .75rem 1rem; background: #f0fdf4; border: 1px solid #bbf7d0; color: #166534; border-radius: 12px; }
+.pill.info { background: #e0f2fe; color: #075985; }
+.pill.danger { background: #fee2e2; color: #991b1b; }
+
+.settlement-card h3 { margin: 1rem 0 .5rem; font-size: .98rem; }
+.settle-meta { display: flex; gap: .5rem; flex-wrap: wrap; margin-bottom: .6rem; }
+.settle-form { display: flex; gap: .7rem; align-items: end; flex-wrap: wrap; margin: .4rem 0 .8rem; }
+.settle-form .fieldline { flex: 1 1 260px; margin-bottom: 0; }
+.settle-form .button { margin-bottom: .15rem; }
+.settle-controls { display: flex; align-items: center; gap: .8rem; flex-wrap: wrap; margin: .7rem 0; }
+.settle-controls form { margin: 0; }
+.badge.bill-status-writing { background: #e0f2fe; color: #075985; }
+.badge.bill-status-settled { background: #dcfce7; color: #166534; }
+.badge.bill-status-failed { background: #fee2e2; color: #991b1b; }
+tr.bill-failed td { background: #fff7f7; }
 .footer { max-width: 1440px; margin: 0 auto; padding: 0 2rem 2rem; display: flex; justify-content: space-between; align-items: center; gap: 1rem; color: var(--muted); font-size: .86rem; }
 .footer-left { display: flex; align-items: center; gap: .7rem; flex-wrap: wrap; }
 .auto-refresh { display: inline-flex; align-items: center; gap: .3rem; font-weight: 700; color: #475569; }
@@ -179,7 +195,7 @@ tr:hover td { background: #fafcff; }
 
 @media (max-width: 1050px) {
   .layout { grid-template-columns: 1fr; }
-  .submit-card, .queue-card, .nodes-section, .jobs-card, .receipts-card, .events-card { grid-column: 1; grid-row: auto; }
+  .submit-card, .queue-card, .nodes-section, .jobs-card, .settlement-card, .receipts-card, .events-card { grid-column: 1; grid-row: auto; }
   .receipts-card, .events-card { grid-column: 1; }
 }
 @media (max-width: 760px) {

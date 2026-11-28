@@ -13,6 +13,10 @@ services:
       STEPS_PER_TICK: "2"
       SAVE_DELAY_TICKS: "2"
       SCHEDULER_BACKGROUND: "1"
+      BILL_DIR: "/data/bills"
+    volumes:
+      # Settlement bills persist here across container restarts and resets.
+      - scheduler-bills:/data/bills
     restart: unless-stopped
     healthcheck:
       test:
@@ -24,3 +28,7 @@ services:
       timeout: 3s
       retries: 12
       start_period: 5s
+
+volumes:
+  scheduler-bills:
+    name: dual-node-scheduler-bills

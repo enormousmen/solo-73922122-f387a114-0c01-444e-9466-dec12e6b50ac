@@ -14,8 +14,10 @@ COPY templates ./templates
 COPY static ./static
 
 RUN useradd --create-home --uid 10001 appuser \
-    && chown -R appuser:appuser /app
+    && mkdir -p /data/bills \
+    && chown -R appuser:appuser /app /data
 USER appuser
 
 EXPOSE 5000
+VOLUME ["/data/bills"]
 CMD ["python", "app.py"]

@@ -6,8 +6,12 @@ unit-tested without a web server or Docker.
 
 from __future__ import annotations
 
+import json
+import os
+import tempfile
 import threading
 import time
+import uuid
 from dataclasses import dataclass, field
 from typing import Any, Optional
 
@@ -44,6 +48,51 @@ RECEIPT_KIND_LABELS = {
     "checkpoint_ack": "保存步数并停算确认",
     "save_failed": "保存失败回执",
 }
+
+BILL_STATUS_LABELS = {
+    "writing": "写盘中",
+    "settled": "已结清",
+    "failed": "写盘失败",
+}
+
+
+@dataclass
+class UsageRecord:
+    """One node-tick of real training progress (one node, one tick)."""
+
+    id: int
+    meter_round: int
+    tick: int
+    node_id: str
+    job_id: str
+    bill_id: Optional[str] = None  # set once claimed by a bill
+
+    def to_dict(self) -> dict[str, Any]:
+        return dict(self.__dict__)
+
+
+@dataclass
+class Bill:
+    """A settlement bill for one job's un-billed node-ticks up to a tick."""
+
+    id: str
+    meter_round: int
+    job_id: str
+    up_to_tick: int
+    node_ticks: int
+    items: list[dict[str, Any]]
+    status: str = "writing"  # writing | settled | failed
+    error: Optional[str] = None
+    created_tick: int = 0
+    created_time: str = ""
+    settled_time: Optional[str] = None
+    file_path: Optional[str] = None
+    in_flight: bool = False
+
+    def to_dict(self) -> dict[str, Any]:
+        data = dict(self.__dict__)
+        data["status_label"] = BILL_STATUS_LABELS.get(self.status, self.status)
+        return data
 
 
 @dataclass
@@ -136,11 +185,20 @@ class Scheduler:
         steps_per_tick: int = 3,
         save_delay_ticks: int = 2,
         log_limit: int = 200,
+        bill_dir: Optional[str] = None,
     ) -> None:
         self.lock = threading.RLock()
+        self.bill_cond = threading.Condition(self.lock)
         self.steps_per_tick = max(1, int(steps_per_tick))
         self.save_delay_ticks = max(1, int(save_delay_ticks))
         self.log_limit = log_limit
+
+        # Settlement bills are JSON files in this directory so they survive a
+        # reset and a container restart (the directory is a mounted volume).
+        self.bill_dir = bill_dir or os.environ.get(
+            "BILL_DIR", os.path.join(os.getcwd(), "data", "bills")
+        )
+        os.makedirs(self.bill_dir, exist_ok=True)
 
         self.tick_count = 0
         self.jobs: dict[str, Job] = {}
@@ -150,11 +208,28 @@ class Scheduler:
         self.receipt_order: list[str] = []
         self.events: list[dict[str, Any]] = []
 
+        # Compute metering state. The ledger holds the current meter round's
+        # node-ticks; bills persist on disk and remain viewable after reset.
+        self.usage_ledger: list[UsageRecord] = []
+        self.bills: dict[str, Bill] = {}
+        self.bill_order: list[str] = []
+        self.meter_round = 1
+        self._usage_seq = 0
+        self._bill_seq = 0
+        self._in_flight_bills = 0
+        self._fail_next_bill_write = False
+
         self._job_seq = 0
         self._receipt_seq = 0
         self._event_seq = 0
 
+        self._load_persisted_bills()
+
         self.log("调度器已启动：两台模拟节点，每台最多一个任务", level="success")
+        self.log(
+            f"算力计量已就绪：当前为第 {self.meter_round} 轮，结算单目录 {self.bill_dir}",
+            level="info",
+        )
 
     # ------------------------------------------------------------------
     # Public query / serialization
@@ -189,6 +264,27 @@ class Scheduler:
             receipt_items = [self.receipts[rid].to_dict() for rid in self.receipt_order]
             receipt_items.reverse()
 
+            bill_items = [self.bills[bid].to_dict() for bid in self.bill_order]
+            bill_items.reverse()
+
+            open_usage = self._open_usage_locked()
+            job_usage: dict[str, dict[str, Any]] = {}
+            for rec in self.usage_ledger:
+                if rec.bill_id is not None:
+                    continue
+                bucket = job_usage.setdefault(
+                    rec.job_id,
+                    {"job_id": rec.job_id, "node_ticks": 0, "min_tick": rec.tick, "max_tick": rec.tick, "nodes": {}},
+                )
+                bucket["node_ticks"] += 1
+                bucket["min_tick"] = min(bucket["min_tick"], rec.tick)
+                bucket["max_tick"] = max(bucket["max_tick"], rec.tick)
+                bucket["nodes"][rec.node_id] = bucket["nodes"].get(rec.node_id, 0) + 1
+            open_usage_items = [
+                {**bucket, "nodes": [{"node_id": nid, "node_ticks": n} for nid, n in sorted(bucket["nodes"].items())]}
+                for bucket in sorted(job_usage.values(), key=lambda b: b["job_id"])
+            ]
+
             return {
                 "tick": self.tick_count,
                 "time": time.strftime("%H:%M:%S"),
@@ -199,6 +295,15 @@ class Scheduler:
                 "queue": queue,
                 "receipts": receipt_items[-80:],
                 "events": list(reversed(self.events[-80:])),
+                "settlement": {
+                    "meter_round": self.meter_round,
+                    "bill_dir": self.bill_dir,
+                    "open_node_ticks": open_usage,
+                    "open_usage": open_usage_items,
+                    "bills": bill_items,
+                    "in_flight_bills": self._in_flight_bills,
+                    "fail_next_bill_write": self._fail_next_bill_write,
+                },
                 "counts": {
                     "held_receipts": sum(
                         1 for r in self.receipts.values() if r.status == "held"
@@ -208,6 +313,10 @@ class Scheduler:
                         for j in self.jobs.values()
                         if j.status in {"queued", "preparing", "running", "stopping", "paused"}
                     ),
+                    "open_node_ticks": open_usage,
+                    "bills": len(self.bills),
+                    "settled_bills": sum(1 for b in self.bills.values() if b.status == "settled"),
+                    "failed_bills": sum(1 for b in self.bills.values() if b.status == "failed"),
                 },
             }
 
@@ -368,11 +477,39 @@ class Scheduler:
 
     def reset(self) -> None:
         with self.lock:
-            self.__init__(  # type: ignore[misc]
-                steps_per_tick=self.steps_per_tick,
-                save_delay_ticks=self.save_delay_ticks,
-                log_limit=self.log_limit,
+            # Do not start a new metering round while a bill is still being
+            # written. The ledger records it touches stay alive until the write
+            # finishes and settles (or fails and releases them).
+            self.wait_for_bill_writes()
+            old_round = self.meter_round
+            self._reset_runtime_locked()
+            self.meter_round = old_round + 1
+            self.log(
+                f"重置演示：计量进入第 {self.meter_round} 轮；历史结算单保留在 {self.bill_dir} 仍可查询",
+                level="warn",
             )
+
+    def _reset_runtime_locked(self) -> None:
+        """Reset the in-memory scheduler state but keep persisted bills."""
+        steps_per_tick = self.steps_per_tick
+        save_delay_ticks = self.save_delay_ticks
+        log_limit = self.log_limit
+        bill_dir = self.bill_dir
+        meter_round = self.meter_round
+        bills = self.bills
+        bill_order = self.bill_order
+        bill_seq = self._bill_seq
+        self.__init__(  # type: ignore[misc]
+            steps_per_tick=steps_per_tick,
+            save_delay_ticks=save_delay_ticks,
+            log_limit=log_limit,
+            bill_dir=bill_dir,
+        )
+        # Restore persisted settlement state; only the runtime ledger is new.
+        self.meter_round = meter_round
+        self.bills = bills
+        self.bill_order = bill_order
+        self._bill_seq = bill_seq
 
     # ------------------------------------------------------------------
     # Simulation tick
@@ -394,10 +531,13 @@ class Scheduler:
             if job.status != "running" or job.kind != "dual":
                 continue
             job.step += self.steps_per_tick
+            # A dual tick really advances training on both nodes: bill two
+            # node-ticks per cluster tick (one node-tick per participating node).
             for node_id in job.nodes:
                 node = self.nodes[node_id]
                 node.step = job.step
                 node.last_step = job.step
+                self._record_usage(node_id, job.id)
             if job.target_steps > 0 and job.step >= job.target_steps:
                 job.step = job.target_steps
                 # Defer resume/cleanup until after this tick's single-node
@@ -416,6 +556,11 @@ class Scheduler:
                 job.step += self.steps_per_tick
                 node.step = job.step
                 node.last_step = job.step
+                # Real compute is still happening while saving, and even after a
+                # failed save (the process never stopped). Both count as a
+                # node-tick. A stopped process awaiting a receipt does not, and a
+                # reserved-only node does not.
+                self._record_usage(node.id, job.id)
 
             if job.status == "running" and job.target_steps > 0 and job.step >= job.target_steps:
                 job.step = job.target_steps
@@ -914,6 +1059,287 @@ class Scheduler:
         for job in list(self.jobs.values()):
             if job.paused_for_dual == dual.id and job.status == "paused":
                 self._resume_single(job, f"双机单 {dual.id} 已{JOB_STATUS_LABELS[status]}，从保存点续跑")
+
+    # ------------------------------------------------------------------
+    # Compute metering and settlement
+    # ------------------------------------------------------------------
+    def _record_usage(self, node_id: str, job_id: str) -> None:
+        """Append one node-tick of real compute for the current meter round."""
+        self._usage_seq += 1
+        self.usage_ledger.append(
+            UsageRecord(
+                id=self._usage_seq,
+                meter_round=self.meter_round,
+                tick=self.tick_count,
+                node_id=node_id,
+                job_id=job_id,
+            )
+        )
+
+    def _open_usage_locked(self) -> int:
+        return sum(1 for rec in self.usage_ledger if rec.bill_id is None)
+
+    def set_bill_write_failure(self, enabled: bool = True) -> dict[str, Any]:
+        with self.lock:
+            self._fail_next_bill_write = bool(enabled)
+            self.log(
+                f"结算单写盘失败模拟{'已开启：下一笔写盘将失败' if enabled else '已关闭'}",
+                level="error" if enabled else "info",
+            )
+            return {"fail_next_bill_write": self._fail_next_bill_write}
+
+    def wait_for_bill_writes(self, timeout: Optional[float] = None) -> bool:
+        """Block until every in-flight bill write finishes. Returns False on timeout."""
+        with self.bill_cond:
+            deadline = None if timeout is None else time.monotonic() + timeout
+            while self._in_flight_bills > 0:
+                remaining = None if deadline is None else max(0.0, deadline - time.monotonic())
+                if deadline is not None and remaining == 0.0:
+                    return False
+                self.bill_cond.wait(timeout=remaining)
+            return True
+
+    def settle(self, up_to_tick: int) -> dict[str, Any]:
+        """Create bills for every job's un-billed node-ticks up to ``up_to_tick``.
+
+        Each node-tick can appear on at most one bill because claiming happens
+        atomically under the scheduler lock: concurrent settle calls serialize
+        here and the second call only sees whatever the first did not claim.
+        """
+        with self.lock:
+            try:
+                up_to_tick = int(up_to_tick)
+            except (TypeError, ValueError):
+                raise ValueError("拍号必须是整数")
+            if up_to_tick < 1:
+                raise ValueError("拍号必须是大于等于 1 的已结束拍号")
+            if up_to_tick > self.tick_count:
+                raise ValueError(
+                    f"拍号 {up_to_tick} 尚未发生，当前只推进到第 {self.tick_count} 拍"
+                )
+
+            # Group claimable node-ticks by job. Already-claimed records carry a
+            # bill_id and are skipped, so concurrent submissions never double bill.
+            grouped: dict[str, list[UsageRecord]] = {}
+            for rec in self.usage_ledger:
+                if rec.bill_id is None and rec.tick <= up_to_tick:
+                    grouped.setdefault(rec.job_id, []).append(rec)
+
+            if not grouped:
+                self.log(
+                    f"第 {self.meter_round} 轮截至第 {up_to_tick} 拍没有可结算的未结节点拍，未出单",
+                    level="warn",
+                )
+                return {
+                    "created": [],
+                    "up_to_tick": up_to_tick,
+                    "meter_round": self.meter_round,
+                    "empty": True,
+                    "message": "没有可结用量，未生成结算单",
+                }
+
+            created: list[Bill] = []
+            for job_id in sorted(grouped):
+                records = grouped[job_id]
+                self._bill_seq += 1
+                bill_id = f"B-{self.meter_round:02d}-{self._bill_seq:04d}"
+                node_totals: dict[str, int] = {}
+                items: list[dict[str, Any]] = []
+                for rec in records:
+                    rec.bill_id = bill_id
+                    node_totals[rec.node_id] = node_totals.get(rec.node_id, 0) + 1
+                    items.append(
+                        {
+                            "record_id": rec.id,
+                            "tick": rec.tick,
+                            "node_id": rec.node_id,
+                            "job_id": rec.job_id,
+                        }
+                    )
+                bill = Bill(
+                    id=bill_id,
+                    meter_round=self.meter_round,
+                    job_id=job_id,
+                    up_to_tick=up_to_tick,
+                    node_ticks=len(records),
+                    items=items,
+                    status="writing",
+                    created_tick=self.tick_count,
+                    created_time=time.strftime("%H:%M:%S"),
+                    in_flight=True,
+                )
+                self.bills[bill_id] = bill
+                self.bill_order.append(bill_id)
+                created.append(bill)
+                self._in_flight_bills += 1
+                per_node = "，".join(f"{nid} {n} 拍" for nid, n in sorted(node_totals.items()))
+                self.log(
+                    f"结算单 {bill_id} 已生成：任务 {job_id} 截至第 {up_to_tick} 拍，"
+                    f"共 {len(records)} 个节点拍（{per_node}），开始写盘",
+                    level="info",
+                    job_id=job_id,
+                )
+
+            # Persist off the lock so disk I/O never blocks training ticks.
+            # Snapshot plain data now; the writer only touches the Bill object.
+            payloads = [(b, self._bill_payload(b)) for b in created]
+            thread = threading.Thread(
+                target=self._persist_bills,
+                args=(payloads,),
+                name="bill-writer",
+                daemon=True,
+            )
+            thread.start()
+
+            return {
+                "created": [b.to_dict() for b in created],
+                "up_to_tick": up_to_tick,
+                "meter_round": self.meter_round,
+                "empty": False,
+                "message": f"已生成 {len(created)} 张结算单，正在后台写盘",
+            }
+
+    def _bill_payload(self, bill: Bill) -> dict[str, Any]:
+        return {
+            "id": bill.id,
+            "meter_round": bill.meter_round,
+            "job_id": bill.job_id,
+            "up_to_tick": bill.up_to_tick,
+            "node_ticks": bill.node_ticks,
+            "items": bill.items,
+            "status": bill.status,
+            "created_tick": bill.created_tick,
+            "created_time": bill.created_time,
+            "file_path": bill.file_path,
+        }
+
+    def _persist_bills(self, payloads: list[tuple[Bill, dict[str, Any]]]) -> None:
+        for bill, payload in payloads:
+            self._persist_one_bill(bill, payload)
+            # Wake reset()/tests as soon as each write finishes.
+            with self.bill_cond:
+                self.bill_cond.notify_all()
+
+    def _persist_one_bill(self, bill: Bill, payload: dict[str, Any]) -> None:
+        # A test/operator switch lets the next write fail so the failure path is
+        # observable. Only one writer thread exists per settle() call.
+        should_fail = False
+        with self.lock:
+            if self._fail_next_bill_write:
+                self._fail_next_bill_write = False
+                should_fail = True
+
+        if should_fail:
+            with self.lock:
+                bill.status = "failed"
+                bill.in_flight = False
+                bill.error = "模拟写盘失败：结算单未持久化"
+                self._release_bill_usage_locked(bill)
+                self._in_flight_bills -= 1
+                self.log(
+                    f"结算单 {bill.id} 写盘失败：用量未结清，仍可再次结算（{bill.error}）",
+                    level="error",
+                    job_id=bill.job_id,
+                )
+            return
+
+        file_path = os.path.join(self.bill_dir, f"{bill.id}.json")
+        tmp_path: Optional[str] = None
+        try:
+            os.makedirs(self.bill_dir, exist_ok=True)
+            # Persist the authoritative final state (settled + file path), not
+            # the pre-write "writing" snapshot.
+            payload = dict(payload)
+            payload["status"] = "settled"
+            payload["file_path"] = file_path
+            payload["settled_time"] = time.strftime("%H:%M:%S")
+            fd, tmp_path = tempfile.mkstemp(
+                prefix=f".{bill.id}.", suffix=".tmp", dir=self.bill_dir
+            )
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                json.dump(payload, handle, ensure_ascii=False, indent=2)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(tmp_path, file_path)
+            with self.lock:
+                bill.status = "settled"
+                bill.in_flight = False
+                bill.file_path = file_path
+                bill.settled_time = payload["settled_time"]
+                self._in_flight_bills -= 1
+                self.log(
+                    f"结算单 {bill.id} 写盘成功并结清：{file_path}",
+                    level="success",
+                    job_id=bill.job_id,
+                )
+        except OSError as exc:
+            with self.lock:
+                bill.status = "failed"
+                bill.in_flight = False
+                bill.error = f"写盘失败：{exc}"
+                self._release_bill_usage_locked(bill)
+                self._in_flight_bills -= 1
+                self.log(
+                    f"结算单 {bill.id} 写盘失败：{exc}；用量未结清，仍可再次结算",
+                    level="error",
+                    job_id=bill.job_id,
+                )
+        finally:
+            if tmp_path and os.path.exists(tmp_path):
+                try:
+                    os.remove(tmp_path)
+                except OSError:
+                    pass
+
+    def _release_bill_usage_locked(self, bill: Bill) -> None:
+        claimed = {item["record_id"] for item in bill.items}
+        for rec in self.usage_ledger:
+            if rec.id in claimed:
+                rec.bill_id = None
+
+    def _load_persisted_bills(self) -> None:
+        """Load bills from the volume so old bills remain viewable after restart."""
+        if not os.path.isdir(self.bill_dir):
+            return
+        max_round = 0
+        for name in sorted(os.listdir(self.bill_dir)):
+            if not name.endswith(".json"):
+                continue
+            path = os.path.join(self.bill_dir, name)
+            try:
+                with open(path, encoding="utf-8") as handle:
+                    data = json.load(handle)
+            except (OSError, json.JSONDecodeError):
+                continue
+            bill_id = str(data.get("id") or os.path.splitext(name)[0])
+            # On disk the bill was settled by definition (only settled files are
+            # renamed into place); keep that authoritative status.
+            bill = Bill(
+                id=bill_id,
+                meter_round=int(data.get("meter_round", 1)),
+                job_id=str(data.get("job_id", "?")),
+                up_to_tick=int(data.get("up_to_tick", 0)),
+                node_ticks=int(data.get("node_ticks", 0)),
+                items=list(data.get("items", [])),
+                status="settled",
+                created_tick=int(data.get("created_tick", 0)),
+                created_time=str(data.get("created_time", "")),
+                settled_time=data.get("settled_time"),
+                file_path=path,
+                in_flight=False,
+            )
+            self.bills[bill_id] = bill
+            self.bill_order.append(bill_id)
+            max_round = max(max_round, bill.meter_round)
+            seq_suffix = bill_id.rsplit("-", 1)[-1]
+            if seq_suffix.isdigit():
+                self._bill_seq = max(self._bill_seq, int(seq_suffix))
+        if self.bill_order:
+            self.meter_round = max_round
+            self.log(
+                f"从持久卷恢复 {len(self.bill_order)} 张历史结算单，最近计量轮次为第 {self.meter_round} 轮",
+                level="info",
+            )
 
     # ------------------------------------------------------------------
     # Small helpers
